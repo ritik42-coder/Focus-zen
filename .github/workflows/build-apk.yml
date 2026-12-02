@@ -23,13 +23,25 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Unzip project
+        run: |
+          mkdir -p /tmp/proj
+          ZIP=$(find . -maxdepth 1 -name '*.zip' | head -n 1)
+          if [ -n "$ZIP" ]; then
+            echo "Unzipping $ZIP"
+            unzip -o -q "$ZIP" -d /tmp/proj
+          else
+            echo "No zip found, using repo files directly"
+            cp -r . /tmp/proj
+          fi
+
       - name: Find project root
         id: root
         run: |
-          FILE=$(find . -name settings.gradle.kts -not -path '*/node_modules/*' | head -n 1)
+          FILE=$(find /tmp/proj -name settings.gradle.kts | head -n 1)
           if [ -z "$FILE" ]; then
-            echo "settings.gradle.kts not found. Repo contents:"
-            find . -maxdepth 3 -not -path './.git/*'
+            echo "settings.gradle.kts not found. Contents:"
+            find /tmp/proj -maxdepth 3
             exit 1
           fi
           DIR=$(dirname "$FILE")
