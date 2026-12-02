@@ -1,61 +1,115 @@
 name: Build APK
+
+# Builds debug + release APKs for AuraFocus and attaches them to the run.
+# Release APK is also attached to a GitHub Release when you push a tag like v1.0.0.
+
 on:
   push:
-    branches: [main, master]
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build:
+  build-apk:
+    name: Assemble APKs
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '21'
 
-      - name: Unzip project
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform and build tools
         run: |
-          set -e
-          if [ ! -f www/index.html ]; then
-            for z in *.zip; do
-              [ -e "$z" ] || continue
-              unzip -o -q "$z"
-            done
-            hit=$(find . -maxdepth 4 -type f -path "*/www/index.html" | head -1)
-            [ -n "$hit" ] && cp -r "$(dirname "$(dirname "$hit")")"/. .
-          fi
-          test -f www/index.html || { echo "www/index.html not found"; exit 1; }
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-36.1" "build-tools;36.0.0" "platform-tools"
 
-      - name: Install dependencies
-        run: npm install
-
-      - name: Add Android platform
-        run: npx cap add android
-
-      - name: Native code and resources
-        run: |
-          set -e
-          D=android/app/src/main/java/com/zenfocus/app
-          RES=android/app/src/main/res
-          mkdir -p "$D" "$RES"
-          cp native/*.java "$D/"
-          cp -r native/res/. "$RES/"
-          python3 native/manifest_patch.py
-
-      - name: Sync and build
-        run: |
-          npx cap sync android
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-
-      - uses: actions/upload-artifact@v4
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
         with:
-          name: ZenFocus-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          gradle-version: '9.3.1'
+          cache-read-only: false
+
+      - name: Prepare signing keystores
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD_SECRET: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD_SECRET: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Debug keystore: the project's debug build type expects ./debug.keystore
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          # Release keystore: reuse yours from secrets, otherwise make a throwaway one
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "Using upload keystore from RELEASE_KEYSTORE_BASE64 secret"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+          else
+            echo "::warning::No RELEASE_KEYSTORE_BASE64 secret set - generating a temporary signing key. This APK cannot update an earlier install; add the secret for stable signing."
+            keytool -genkeypair -v \
+              -keystore my-upload-key.jks \
+              -storepass "${STORE_PASSWORD_SECRET:-aurafocus}" \
+              -keypass "${KEY_PASSWORD_SECRET:-aurafocus}" \
+              -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=AuraFocus,O=AuraFocus,C=IN"
+          fi
+
+          # build.gradle.kts reads these env vars for the release signing config
+          {
+            echo "STORE_PASSWORD=${STORE_PASSWORD_SECRET:-aurafocus}"
+            echo "KEY_PASSWORD=${KEY_PASSWORD_SECRET:-aurafocus}"
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks"
+          } >> "$GITHUB_ENV"
+
+      - name: Write .env for the secrets plugin
+        env:
+          GEMINI_API_KEY_SECRET: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "${GEMINI_API_KEY_SECRET:-}" ]; then
+            echo "GEMINI_API_KEY=${GEMINI_API_KEY_SECRET}" > .env
+          else
+            cp .env.example .env
+          fi
+
+      - name: Build debug and release APKs
+        run: gradle assembleDebug assembleRelease --stacktrace --no-daemon
+
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/*.apk "dist/AuraFocus-debug.apk"
+          cp app/build/outputs/apk/release/*.apk "dist/AuraFocus-release.apk" 2>/dev/null || true
+          ls -lh dist
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurafocus-apks
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach APKs to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.apk
+          generate_release_notes: true
