@@ -23,8 +23,21 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      # debug.keystore is git-ignored but referenced by build.gradle.kts, so generate it here
+      - name: Find project root
+        id: root
+        run: |
+          FILE=$(find . -name settings.gradle.kts -not -path '*/node_modules/*' | head -n 1)
+          if [ -z "$FILE" ]; then
+            echo "settings.gradle.kts not found. Repo contents:"
+            find . -maxdepth 3 -not -path './.git/*'
+            exit 1
+          fi
+          DIR=$(dirname "$FILE")
+          echo "Project root: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
       - name: Create debug keystore
+        working-directory: ${{ steps.root.outputs.dir }}
         run: |
           keytool -genkeypair -v -keystore debug.keystore \
             -storepass android -keypass android -alias androiddebugkey \
@@ -32,11 +45,12 @@ jobs:
             -dname "CN=Android Debug,O=Android,C=US"
 
       - name: Build debug APK
+        working-directory: ${{ steps.root.outputs.dir }}
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: AuraFocus-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.root.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
