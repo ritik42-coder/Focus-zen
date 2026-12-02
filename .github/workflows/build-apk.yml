@@ -1,24 +1,13 @@
 name: Build APK
 
-# Builds debug + release APKs for AuraFocus and attaches them to the run.
-# Release APK is also attached to a GitHub Release when you push a tag like v1.0.0.
-
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'v*' ]
-  pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
-  build-apk:
-    name: Assemble APKs
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,87 +18,25 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK platform and build tools
-        run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platforms;android-36.1" "build-tools;36.0.0" "platform-tools"
-
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
-          cache-read-only: false
 
-      - name: Prepare signing keystores
-        env:
-          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          STORE_PASSWORD_SECRET: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD_SECRET: ${{ secrets.KEY_PASSWORD }}
+      # debug.keystore is git-ignored but referenced by build.gradle.kts, so generate it here
+      - name: Create debug keystore
         run: |
-          set -euo pipefail
-
-          # Debug keystore: the project's debug build type expects ./debug.keystore
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android -keypass android \
-            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+          keytool -genkeypair -v -keystore debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-          # Release keystore: reuse yours from secrets, otherwise make a throwaway one
-          if [ -n "${KEYSTORE_BASE64:-}" ]; then
-            echo "Using upload keystore from RELEASE_KEYSTORE_BASE64 secret"
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
-          else
-            echo "::warning::No RELEASE_KEYSTORE_BASE64 secret set - generating a temporary signing key. This APK cannot update an earlier install; add the secret for stable signing."
-            keytool -genkeypair -v \
-              -keystore my-upload-key.jks \
-              -storepass "${STORE_PASSWORD_SECRET:-aurafocus}" \
-              -keypass "${KEY_PASSWORD_SECRET:-aurafocus}" \
-              -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=AuraFocus,O=AuraFocus,C=IN"
-          fi
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
 
-          # build.gradle.kts reads these env vars for the release signing config
-          {
-            echo "STORE_PASSWORD=${STORE_PASSWORD_SECRET:-aurafocus}"
-            echo "KEY_PASSWORD=${KEY_PASSWORD_SECRET:-aurafocus}"
-            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks"
-          } >> "$GITHUB_ENV"
-
-      - name: Write .env for the secrets plugin
-        env:
-          GEMINI_API_KEY_SECRET: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          if [ -n "${GEMINI_API_KEY_SECRET:-}" ]; then
-            echo "GEMINI_API_KEY=${GEMINI_API_KEY_SECRET}" > .env
-          else
-            cp .env.example .env
-          fi
-
-      - name: Build debug and release APKs
-        run: gradle assembleDebug assembleRelease --stacktrace --no-daemon
-
-      - name: Collect APKs
-        run: |
-          mkdir -p dist
-          cp app/build/outputs/apk/debug/*.apk "dist/AuraFocus-debug.apk"
-          cp app/build/outputs/apk/release/*.apk "dist/AuraFocus-release.apk" 2>/dev/null || true
-          ls -lh dist
-
-      - name: Upload APK artifacts
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: aurafocus-apks
-          path: dist/*.apk
+          name: AuraFocus-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 30
-
-      - name: Attach APKs to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.apk
-          generate_release_notes: true
